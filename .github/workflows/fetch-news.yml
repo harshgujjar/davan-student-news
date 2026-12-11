@@ -28,10 +28,19 @@ on:
 concurrency:
   group: fetch-news
   cancel-in-progress: false
+# 2026-12-11 (user: the IBJA rate reached the apps hours late - GitHub ran the timed entries above only 3-5 times a day): each run
+# starts the NEXT run itself, 15 minutes after it began, 9:15 am - 9:45 pm IST, Mon-Sat (the last step). GitHub allows a run's own
+# GITHUB_TOKEN to start workflow_dispatch runs, so no extra key is needed. The first timed run of the morning starts the chain; if
+# the chain ever breaks, the next timed run starts it again. Public repository: the waiting costs no Actions minutes.
+permissions:
+  contents: read
+  actions: write
 jobs:
   fetch-news:
     runs-on: ubuntu-latest
     steps:
+      - name: Note the start time
+        run: echo "RUN_T0=$(date +%s)" >> "$GITHUB_ENV"
       - name: Check out repo
         uses: actions/checkout@v4
       - name: Set up Node.js
@@ -52,3 +61,12 @@ jobs:
           # once-daily quota promise from fetch_news.js's own comments.
           STOCK_FETCH: ${{ (github.event.schedule == '30 10 * * *') || (github.event.inputs.stock_fetch == 'true') }}
         run: node fetch_news.js
+      - name: Start the next run in 15 minutes (9:15 am - 9:45 pm IST, Mon-Sat)
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          d=$(TZ=Asia/Kolkata date +%u); m=$((10#$(TZ=Asia/Kolkata date +%H) * 60 + 10#$(TZ=Asia/Kolkata date +%M)))
+          if [ "$d" -eq 7 ] || [ "$m" -lt 555 ] || [ "$m" -gt 1305 ]; then echo "outside 9:15 am - 9:45 pm IST Mon-Sat - no next run"; exit 0; fi
+          wait=$(( 900 - ($(date +%s) - RUN_T0) )); [ "$wait" -gt 0 ] && sleep "$wait"
+          gh workflow run fetch-news.yml --repo "$GITHUB_REPOSITORY" --ref main && echo "next run started" || echo "could not start the next run (the next timed run restarts the chain)"
