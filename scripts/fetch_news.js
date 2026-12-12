@@ -15,6 +15,7 @@
  *           existing source
  *   PATCH — bug fix, wording/comment change, no new data written
  *
+ * v1.13.0 (2026-12-12) — FIX: today's IBJA rate is read from the page's separate TODAY table (Purity / AM / PM, no date); the "Previous 30 Days" list gets today's row only after midnight, so every rate was one day late and the staff / student 12:45 "Gold & silver today" notification (needs goldSilverAsOf = today) never came (user, 12-Dec-2026). ibjaDebug.today shows what was read.
  * v1.12.2 (2026-11-27) — PATCH: retail silver is shown only when both agreeing sites have a silver value within 3% of each other (a lone 1,65,000 reading looked high).
  * v1.12.1 (2026-11-26) — PATCH: retail silver must be within 7% of IBJA silver moved by 1.5 x gold's change (a 1,32,000 reading was ~10% too low next to MCX / Open Press ~1,44,000-1,47,000 and is now refused; the silver row hides instead of showing a doubtful number).
  * v1.12.0 (2026-11-26) — MINOR (user: "check properly"): the retail rate is used only when two sites agree within 2% (or one site is within 5% of the previous reading); a single misread (1,14,400 vs 1,23,270 on Groww / Kotak Neo) is no longer shown. liveDebug lists each site's reading.
@@ -654,14 +655,37 @@ async function fetchIbjaRates() {
       await admin.database().ref('widgetConfig/newsSourceConfig/ibjaDebug').set({ at: Date.now(), htmlLen: html.length, rows: rows.length, dates: dts.slice(0, 14), newestRow: rows.length ? rows.reduce((a, r) => (r.iso > a ? r.iso : a), '') : '',
         sample: text.slice(Math.max(0, i0 - 60), Math.max(0, i0) + 420) });
     } catch (e) { /* debug only */ }
-    if (!rows.length) throw new Error('no rate rows found on the page');
+    // v1.13.0 — today's rates sit in their own table (Purity | AM | PM, no date) between "Purity AM PM" and "Previous 30 Days";
+    // the dated list gets today's row only after midnight. Read today's table on Mon-Fri (IST) and add it as today's row.
+    let todayDbg = null;
+    try {
+      const a = text.search(/Purity AM PM/i), b = text.search(/Previous 30 Days/i);
+      const seg = a >= 0 && b > a ? text.slice(a + 12, b) : '';
+      const ist = istNow(), wd = ist.getUTCDay(), todayIso = istIso(ist);
+      const num = (x) => (x && /^\d+$/.test(x) ? +x : 0);
+      let sv = null; const segG = seg.replace(/Silver\s*(?:999)?\s+(\d{4,8}|NA|-)(?:\s+(\d{4,8}|NA|-))?/i, (all, x, y) => { sv = [num(x), num(y)]; return ' '; });
+      const g = {}; let mm; const gre = /\b(999|995|916|750|585)\b(?:\s*Purity)?\s+(\d{4,7}|NA|-)(?:\s+(\d{4,7}|NA|-))?/g;
+      while ((mm = gre.exec(segG))) if (!g[mm[1]]) g[mm[1]] = [num(mm[2]), num(mm[3])];
+      todayDbg = { seg: seg.slice(0, 300), g, sv, wd };
+      if (wd >= 1 && wd <= 5 && g['999'] && g['916'] && g['750'] && sv) {
+        const k = g['999'][1] && g['916'][1] && g['750'][1] && sv[1] ? 1 : 0;   // PM column filled -> closing rate
+        const t = { iso: todayIso, g999: g['999'][k], g916: g['916'][k], g750: g['750'][k], silverKg: sv[k] };
+        const prevBest = rows.reduce((x, r) => (!x || r.iso > x.iso ? r : x), null);
+        const near = !prevBest || Math.abs(t.g999 / prevBest.g999 - 1) < 0.1;
+        if (t.g999 && t.silverKg && near && !rows.some((r) => r.iso === todayIso)) { t.today = k ? 'PM' : 'AM'; todayDbg.used = t; }
+        else todayDbg.skip = !near ? 'more than 10% from the last dated row' : 'empty or already listed';
+      }
+    } catch (e) { todayDbg = { err: e.message }; }
+    if (!rows.length && !(todayDbg && todayDbg.used)) throw new Error('no rate rows found on the page');
     // The AM block comes first; the PM block starts where the dates run back to the top.
     const am = [], pm = [];
     for (const r of rows) { if (!pm.length && (!am.length || r.iso < am[am.length - 1].iso)) am.push(r); else pm.push(r); }
+    try { await admin.database().ref('widgetConfig/newsSourceConfig/ibjaDebug/today').set(todayDbg || null); } catch (e) { /* debug only */ }
+    const tu = todayDbg && todayDbg.used;
     const newest = [...am, ...pm].reduce((a, r) => (r.iso > a ? r.iso : a), '');
-    const pmRow = pm.find((r) => r.iso === newest);
-    const row = pmRow || am.find((r) => r.iso === newest);
-    const session = pmRow ? 'PM' : 'AM';
+    const pmRow = tu ? null : pm.find((r) => r.iso === newest);
+    const row = tu || pmRow || am.find((r) => r.iso === newest);
+    const session = tu ? tu.today : (pmRow ? 'PM' : 'AM');
     const ok = row.g999 > 30000 && row.g999 < 1000000 && row.g916 / row.g999 > 0.88 && row.g916 / row.g999 < 0.95
       && row.g750 / row.g999 > 0.70 && row.g750 / row.g999 < 0.80 && row.silverKg > 20000 && row.silverKg < 2000000;
     if (!ok) throw new Error('numbers out of range: ' + JSON.stringify(row));
@@ -1511,7 +1535,7 @@ async function runFetchCycle() {
   }
 
   // v1.10.0 — live indicative rate (kept from the previous run when the spot source fails, the page hides it after 12 h)
-  payload.ratesJobVer = 'v1.12.2 · 27 Nov 2026';
+  payload.ratesJobVer = 'v1.13.0 · 12 Dec 2026';
   try { payload.liveRate = await liveIndicative(payload); }
   catch (e) {
     console.warn('runFetchCycle: live indicative failed:', e.message);
