@@ -61,12 +61,22 @@ jobs:
           # once-daily quota promise from fetch_news.js's own comments.
           STOCK_FETCH: ${{ (github.event.schedule == '30 10 * * *') || (github.event.inputs.stock_fetch == 'true') }}
         run: node fetch_news.js
-      - name: Start the next run in 15 minutes (9:15 am - 9:45 pm IST, Mon-Sat)
+      # 2026-12-15 (Mon 14-Dec: GitHub's first timed run came at 3:44 pm IST, so no rate / 🥇 notification all day; the Cloudflare
+      # backup gets 403 - its key has no access to this repo): the chain never stops now. 9:15 am - 9:45 pm IST Mon-Sat the next run
+      # starts 15 min after this one; at other times 60 min after (hourly overnight and on Sunday), so the morning chain is already
+      # running at 9:15 am whatever GitHub's timer does. The concurrency group keeps only one run + one waiting, so chains never pile up.
+      - name: Start the next run (15 min in market hours, else 60 min)
         if: always()
+        timeout-minutes: 70
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           d=$(TZ=Asia/Kolkata date +%u); m=$((10#$(TZ=Asia/Kolkata date +%H) * 60 + 10#$(TZ=Asia/Kolkata date +%M)))
-          if [ "$d" -eq 7 ] || [ "$m" -lt 555 ] || [ "$m" -gt 1305 ]; then echo "outside 9:15 am - 9:45 pm IST Mon-Sat - no next run"; exit 0; fi
-          wait=$(( 900 - ($(date +%s) - RUN_T0) )); [ "$wait" -gt 0 ] && sleep "$wait"
+          gap=900
+          if [ "$d" -eq 7 ] || [ "$m" -lt 555 ] || [ "$m" -gt 1305 ]; then
+            gap=3600; left=$(( (555 - m + 1440) % 1440 * 60 ))   # seconds to 9:15 am IST
+            [ "$d" -ne 7 ] || [ "$m" -ge 555 ] || left=99999          # Sunday morning: no need to hurry
+            [ "$left" -gt 0 ] && [ "$left" -lt "$gap" ] && gap=$left && echo "next run at 9:15 am IST"
+          fi
+          wait=$(( gap - ($(date +%s) - RUN_T0) )); [ "$wait" -gt 0 ] && sleep "$wait"
           gh workflow run fetch-news.yml --repo "$GITHUB_REPOSITORY" --ref main && echo "next run started" || echo "could not start the next run (the next timed run restarts the chain)"
