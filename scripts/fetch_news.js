@@ -15,6 +15,8 @@
  *           existing source
  *   PATCH — bug fix, wording/comment change, no new data written
  *
+ * v1.14.0 (2026-12-30) — MINOR (user: news with pictures and links in the new Davan app): also saves the story's own page of each headline as
+ *                        indiaLink / worldLink / bollywoodLink / sandalwoodLink (same order as *Headlines, '' = none; https only). No new reads. Pairs with Davan 10.
  * v1.13.0 (2026-12-12) — FIX: today's IBJA rate is read from the page's separate TODAY table (Purity / AM / PM, no date); the "Previous 30 Days" list gets today's row only after midnight, so every rate was one day late and the staff / student 12:45 "Gold & silver today" notification (needs goldSilverAsOf = today) never came (user, 12-Dec-2026). ibjaDebug.today shows what was read.
  * v1.12.2 (2026-11-27) — PATCH: retail silver is shown only when both agreeing sites have a silver value within 3% of each other (a lone 1,65,000 reading looked high).
  * v1.12.1 (2026-11-26) — PATCH: retail silver must be within 7% of IBJA silver moved by 1.5 x gold's change (a 1,32,000 reading was ~10% too low next to MCX / Open Press ~1,44,000-1,47,000 and is now refused; the silver row hides instead of showing a doubtful number).
@@ -25,8 +27,6 @@
  *                        (A); IBJA late -> Indian retail pages (B: Goodreturns, Groww, Kotak Neo; each number checked against the last IBJA rate);
  *                        then A with an older ratio, else null. The spot is logged each run (newsSourceConfig/spotLog) so a late IBJA row is matched to the
  *                        spot of its own publish time. Sources / limits editable in newsSourceConfig/liveCfg. Debug: newsSourceConfig/liveDebug.
- * v1.11.0 (2026-12-30) — MINOR (user: news with pictures and links in the new Davan app): also saves the story's own page of each headline as
- *                        indiaLink / worldLink / bollywoodLink / sandalwoodLink (same order as *Headlines, '' = none; https only). No new reads. Pairs with Davan 10.
  * v1.10.1 (2026-11-23) — PATCH: after 6 pm the note says "IBJA has not published a new rate today (holiday or not posted)" (it cannot know it is a holiday).
  * v1.10.0 (2026-11-20) — MINOR (user: "present rate not showing ... build the live indicator"): new field news.liveRate = {g24, g22, skg, at, basis, cal}
  *                        = live international price (goldprice.dev) x a ratio that is re-measured against IBJA on the first run after each new
@@ -432,7 +432,7 @@ async function fetchWithRetryOn429(url, opts = {}, maxRetries = 2, delayMs = 500
 // being broken.
 // v1.8.0: picture of each headline (RSS enclosure / media:content / media:thumbnail / first <img> of the description), by headline text.
 const NEWS_IMG = new Map();
-const NEWS_LINK = new Map();   // v1.11.0: headline -> the story's own page
+const NEWS_LINK = new Map();   // v1.14.0: headline -> the story's own page
 function rssItemImage(item) {
   const pick = (x) => { if (Array.isArray(x)) x = x[0]; return x && x.$ && x.$.url ? String(x.$.url) : ''; };
   let u = pick(item['media:content']) || pick(item['media:thumbnail']);
@@ -443,7 +443,7 @@ function rssItemImage(item) {
   }
   return /^https:\/\//i.test(u) ? u : '';
 }
-// v1.11.0: https link of a feed item ('' = none)
+// v1.14.0: https link of a feed item ('' = none)
 function rssItemLink(item) {
   const g = item.guid && (item.guid._ || item.guid);
   for (const x of [Array.isArray(item.link) ? item.link[0] : item.link, g]) {
@@ -523,7 +523,7 @@ async function fetchSectionHeadlines(sectionKey, enabledSourceKeys, maxCount = 4
       list.push(headline);
       src.push(keys[k]);
       img.push(NEWS_IMG.get(headline) || '');   // v1.8.0
-      link.push(NEWS_LINK.get(headline) || '');   // v1.11.0
+      link.push(NEWS_LINK.get(headline) || '');   // v1.14.0
     }
   }
   return { list, src, img, link };
@@ -1373,7 +1373,7 @@ async function runFetchCycle() {
     sandalwoodSrc: sandalwoodSec.src,
     // v1.8.0: picture URL per headline (same order, '' = none) for the student widget's thumbnails
     indiaImg: indiaSec.img, worldImg: worldSec.img, bollywoodImg: bollywoodSec.img, sandalwoodImg: sandalwoodSec.img,
-    // v1.11.0: the story's own page per headline (same order, '' = none) for the News page of the Davan app
+    // v1.14.0: the story's own page per headline (same order, '' = none) for the News page of the Davan app
     indiaLink: indiaSec.link, worldLink: worldSec.link, bollywoodLink: bollywoodSec.link, sandalwoodLink: sandalwoodSec.link,
     usdInrRate,
     weatherLine,
