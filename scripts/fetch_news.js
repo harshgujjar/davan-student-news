@@ -25,6 +25,8 @@
  *                        (A); IBJA late -> Indian retail pages (B: Goodreturns, Groww, Kotak Neo; each number checked against the last IBJA rate);
  *                        then A with an older ratio, else null. The spot is logged each run (newsSourceConfig/spotLog) so a late IBJA row is matched to the
  *                        spot of its own publish time. Sources / limits editable in newsSourceConfig/liveCfg. Debug: newsSourceConfig/liveDebug.
+ * v1.11.0 (2026-12-30) — MINOR (user: news with pictures and links in the new Davan app): also saves the story's own page of each headline as
+ *                        indiaLink / worldLink / bollywoodLink / sandalwoodLink (same order as *Headlines, '' = none; https only). No new reads. Pairs with Davan 10.
  * v1.10.1 (2026-11-23) — PATCH: after 6 pm the note says "IBJA has not published a new rate today (holiday or not posted)" (it cannot know it is a holiday).
  * v1.10.0 (2026-11-20) — MINOR (user: "present rate not showing ... build the live indicator"): new field news.liveRate = {g24, g22, skg, at, basis, cal}
  *                        = live international price (goldprice.dev) x a ratio that is re-measured against IBJA on the first run after each new
@@ -430,6 +432,7 @@ async function fetchWithRetryOn429(url, opts = {}, maxRetries = 2, delayMs = 500
 // being broken.
 // v1.8.0: picture of each headline (RSS enclosure / media:content / media:thumbnail / first <img> of the description), by headline text.
 const NEWS_IMG = new Map();
+const NEWS_LINK = new Map();   // v1.11.0: headline -> the story's own page
 function rssItemImage(item) {
   const pick = (x) => { if (Array.isArray(x)) x = x[0]; return x && x.$ && x.$.url ? String(x.$.url) : ''; };
   let u = pick(item['media:content']) || pick(item['media:thumbnail']);
@@ -439,6 +442,15 @@ function rssItemImage(item) {
     const m = d.match(/<img[^>]+src=["']([^"']+)["']/i); if (m) u = m[1];
   }
   return /^https:\/\//i.test(u) ? u : '';
+}
+// v1.11.0: https link of a feed item ('' = none)
+function rssItemLink(item) {
+  const g = item.guid && (item.guid._ || item.guid);
+  for (const x of [Array.isArray(item.link) ? item.link[0] : item.link, g]) {
+    const u = typeof x === 'string' ? x.trim().replace(/^http:/i, 'https:') : '';
+    if (/^https:\/\/[^\s"'<>]+$/i.test(u)) return u;
+  }
+  return '';
 }
 async function fetchRssHeadlines(url, max) {
   const res = await fetchWithTimeout(url, {
@@ -455,7 +467,7 @@ async function fetchRssHeadlines(url, max) {
   for (const item of itemList) {
     try {
       const title = typeof item.title === 'string' ? item.title : (item.title && item.title._);
-      if (title && title.trim()) { headlines.push(title.trim()); const im = rssItemImage(item); if (im) NEWS_IMG.set(title.trim(), im); }
+      if (title && title.trim()) { headlines.push(title.trim()); const im = rssItemImage(item); if (im) NEWS_IMG.set(title.trim(), im); const ln = rssItemLink(item); if (ln) NEWS_LINK.set(title.trim(), ln); }
     } catch (e) {
       // skip malformed single item, keep going
     }
@@ -485,7 +497,7 @@ async function fetchSectionHeadlines(sectionKey, enabledSourceKeys, maxCount = 4
   const sectionSources = NEWS_SOURCES[sectionKey] || {};
   const keys = enabledSourceKeys.filter((key) => sectionSources[key]);
 
-  if (keys.length === 0) return { list: [], src: [], img: [] };
+  if (keys.length === 0) return { list: [], src: [], img: [], link: [] };
 
   const perSourceMax = maxCount; // fetch up to maxCount from EACH source, then trim the merged/deduped result down to maxCount overall
   const results = await Promise.all(
@@ -500,7 +512,7 @@ async function fetchSectionHeadlines(sectionKey, enabledSourceKeys, maxCount = 4
   // v1.7.0: take turns between the sources (1st of each, then 2nd of each, ...) so every ticked source shows up,
   // and remember which source each headline came from (src[i] belongs to list[i]).
   const seen = new Set();
-  const list = [], src = [], img = [];
+  const list = [], src = [], img = [], link = [];
   for (let i = 0; i < perSourceMax && list.length < maxCount; i++) {
     for (let k = 0; k < results.length && list.length < maxCount; k++) {
       const headline = results[k][i];
@@ -511,9 +523,10 @@ async function fetchSectionHeadlines(sectionKey, enabledSourceKeys, maxCount = 4
       list.push(headline);
       src.push(keys[k]);
       img.push(NEWS_IMG.get(headline) || '');   // v1.8.0
+      link.push(NEWS_LINK.get(headline) || '');   // v1.11.0
     }
   }
-  return { list, src, img };
+  return { list, src, img, link };
 }
 
 // Frankfurter returns { amount, base, date, rate }. Rounds to 2 decimals
@@ -1360,6 +1373,8 @@ async function runFetchCycle() {
     sandalwoodSrc: sandalwoodSec.src,
     // v1.8.0: picture URL per headline (same order, '' = none) for the student widget's thumbnails
     indiaImg: indiaSec.img, worldImg: worldSec.img, bollywoodImg: bollywoodSec.img, sandalwoodImg: sandalwoodSec.img,
+    // v1.11.0: the story's own page per headline (same order, '' = none) for the News page of the Davan app
+    indiaLink: indiaSec.link, worldLink: worldSec.link, bollywoodLink: bollywoodSec.link, sandalwoodLink: sandalwoodSec.link,
     usdInrRate,
     weatherLine,
     quoteText,
