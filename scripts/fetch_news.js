@@ -15,6 +15,8 @@
  *           existing source
  *   PATCH — bug fix, wording/comment change, no new data written
  *
+ * v1.15.0 (2026-12-30) — FIX (user: "market is missing"): BharatStock refuses all day (429) and each run then wrote blanks. Nifty 50, Nifty Bank and now
+ *                        Sensex come from Moneycontrol, then NSE, then Yahoo; the last good figure is kept when none answers. New field `markets`.
  * v1.14.0 (2026-12-30) — MINOR (user: news with pictures and links in the new Davan app): also saves the story's own page of each headline as
  *                        indiaLink / worldLink / bollywoodLink / sandalwoodLink (same order as *Headlines, '' = none; https only). No new reads. Pairs with Davan 10.
  * v1.13.0 (2026-12-12) — FIX: today's IBJA rate is read from the page's separate TODAY table (Purity / AM / PM, no date); the "Previous 30 Days" list gets today's row only after midnight, so every rate was one day late and the staff / student 12:45 "Gold & silver today" notification (needs goldSilverAsOf = today) never came (user, 12-Dec-2026). ibjaDebug.today shows what was read.
@@ -1092,6 +1094,30 @@ async function fetchIndexEodChange(apiUrl, apiKey, label) {
   }
 }
 
+// v1.15.0 — Nifty 50, Nifty Bank and Sensex from Moneycontrol, then NSE, then Yahoo (BharatStock answered 429 "too many requests" all day and
+// each run then wrote blanks). -> [{ k, n, v, c, p, d, t, open, src }]; an index nobody answers for is left out (the last good one is kept below).
+const MKT = [{ k: 'nifty', n: 'Nifty 50', mc: 'in%3BNSX', nse: 'NIFTY 50', y: '%5ENSEI' }, { k: 'bankNifty', n: 'Nifty Bank', mc: 'in%3Bnbx', nse: 'NIFTY BANK', y: '%5ENSEBANK' }, { k: 'sensex', n: 'Sensex', mc: 'in%3BSEN', y: '%5EBSESN' }];
+const mktUa = { headers: { 'User-Agent': 'Mozilla/5.0' } };
+// Moneycontrol answers curl but refuses node's own fetch (davan-scraper money/CAN-DO.md)
+const curlText = (u) => new Promise((ok, no) => require('child_process').execFile('curl', ['-sf', '-m', '12', '-A', 'Mozilla/5.0', u], (e, o) => (e ? no(new Error('curl ' + e.code)) : ok(o))));
+function mktRow(m, v, prev, ms, src) {
+  v = Number(v); prev = Number(prev); if (!(v > 0) || !(prev > 0) || Math.abs(v / prev - 1) > 0.25 || !(ms > 0)) throw new Error('odd answer');
+  const i = new Date(ms + 19800000), min = i.getUTCHours() * 60 + i.getUTCMinutes(), day = i.toISOString().slice(0, 10), c = v - prev, p = (c / prev) * 100;
+  return { k: m.k, n: m.n, v: v.toFixed(2), c: (c >= 0 ? '+' : '') + c.toFixed(2), p: (p >= 0 ? '+' : '') + p.toFixed(2), d: day, t: ms, open: min < 930, src };
+}
+async function fetchMarkets() {
+  const out = []; let nse = null;
+  for (const m of MKT) {
+    const ways = [
+      async () => { const d = JSON.parse(await curlText('https://priceapi.moneycontrol.com/pricefeed/notapplicable/inidicesindia/' + m.mc)).data; return mktRow(m, d.pricecurrent, d.priceprevclose, Number(d.lastupd_epoch) * 1000, 'moneycontrol'); },
+      async () => { if (!m.nse) throw new Error('not on NSE'); if (!nse) nse = await (await fetchWithTimeout('https://www.nseindia.com/api/allIndices', mktUa)).json(); const d = nse.data.find((x) => x.index === m.nse); return mktRow(m, d.last, d.previousClose, Date.parse(nse.timestamp + ' GMT+0530'), 'nse'); },
+      async () => { const d = (await (await fetchWithTimeout('https://query1.finance.yahoo.com/v8/finance/chart/' + m.y + '?range=1d&interval=1d', mktUa)).json()).chart.result[0].meta; const q = Number(d.regularMarketChangePercent); return mktRow(m, d.regularMarketPrice, d.regularMarketChangePercent != null && Math.abs(q) < 25 ? d.regularMarketPrice / (1 + q / 100) : d.chartPreviousClose || d.previousClose, d.regularMarketTime * 1000, 'yahoo'); },
+    ];
+    for (const w of ways) { try { out.push(await w()); break; } catch (e) { console.warn('fetchMarkets ' + m.n + ':', e.message); } }
+  }
+  return out;
+}
+
 async function fetchNiftyData() {
   const empty = { niftyClose: '', niftyChangePct: '', niftyDate: '' };
   const apiKey = process.env.BHARATSTOCK_API_KEY;
@@ -1278,7 +1304,7 @@ async function runFetchCycle() {
   // Promise.all. They only run on the once-daily post-market-close
   // trigger (isStockFetchRun below), never the 45-min news cycle — see
   // that flag's own comment for the full BharatStock-quota reasoning.
-  const [indiaSec, worldSec, bollywoodSec, sandalwoodSec, usdInrRate, weatherLine, quoteText, goldSilver, horoscopeBySign, nifty, aedInrRate] = await Promise.all([
+  const [indiaSec, worldSec, bollywoodSec, sandalwoodSec, usdInrRate, weatherLine, quoteText, goldSilver, horoscopeBySign, markets, aedInrRate] = await Promise.all([
     fetchSectionHeadlines('india', indiaSources, indiaMaxCount),
     fetchSectionHeadlines('world', worldSources, worldMaxCount),
     fetchSectionHeadlines('bollywood', bollywoodSources, bollywoodMaxCount),
@@ -1291,7 +1317,7 @@ async function runFetchCycle() {
     // fetch here (they catch internally and return an empty value), so
     // adding them to Promise.all cannot make it reject.
     fetchHoroscopes(),
-    fetchNiftyData(),
+    fetchMarkets(),   // v1.15.0
     fetchUsdInrRate(SOURCES.aedRateApi),   // v1.5.0 — Dubai dirham
   ]);
   // v1.7.0: each section = { list: headlines, src: the source key of each one }
@@ -1335,7 +1361,7 @@ async function runFetchCycle() {
   let roeComputedDate = '';
   if (isStockFetchRun) {
     [bankNifty, roeStocks] = await Promise.all([
-      fetchBankNiftyData(),
+      { bankNiftyClose: '', bankNiftyChangePct: '', bankNiftyDate: '' },   // v1.15.0: comes from fetchMarkets
       fetchTopROEStocks(),
     ]);
     roeComputedDate = (roeStocks[0] && roeStocks[0].computedAt) || '';
@@ -1399,9 +1425,8 @@ async function runFetchCycle() {
     // fields were silently dropped once before (see w69).
     horoscopeBySign,
     horoscopeDate: new Date().toISOString().slice(0, 10),
-    niftyClose: nifty.niftyClose,
-    niftyChangePct: nifty.niftyChangePct,
-    niftyDate: nifty.niftyDate,
+    niftyClose: '', niftyChangePct: '', niftyDate: '',   // v1.15.0: filled below (closing figures only)
+    markets,
     // 2026-09-08 — Bank Nifty / ROE screener. See isStockFetchRun above:
     // freshly fetched on the once-daily stock run, carried forward
     // unchanged on every other run in between.
@@ -1465,6 +1490,15 @@ async function runFetchCycle() {
     payload.goldSilverAsOf = goldSilver.date || istIso(istNow());
     payload.goldSilverError = '';
   }
+  // v1.15.0 — indices: one nobody answered for keeps its last figure; the old fields (old widgets write "Close") change only after the market closes
+  try {
+    const prev = (await admin.database().ref('widgetConfig/news').once('value')).val() || {}, pm = Array.isArray(prev.markets) ? prev.markets : [];
+    payload.markets = MKT.map((m) => markets.find((x) => x.k === m.k) || pm.find((x) => x && x.k === m.k)).filter(Boolean);
+    for (const k of ['nifty', 'bankNifty']) {
+      const x = payload.markets.find((y) => y.k === k), f = [k + 'Close', k + 'ChangePct', k + 'Date'];
+      const val = x && !x.open ? [x.v, x.p, x.d] : f.map((y) => prev[y] || ''); f.forEach((y, i) => { payload[y] = val[i]; });
+    }
+  } catch (e) { console.warn('runFetchCycle: markets:', e.message); }
   // v1.5.0 — the currencies keep their last value when a fetch fails, like gold
   if (!payload.usdInrRate || !payload.aedInrRate || payload.fx.some((x) => !x.r)) {
     try {
@@ -1550,7 +1584,7 @@ async function runFetchCycle() {
   }
 
   // v1.10.0 — live indicative rate (kept from the previous run when the spot source fails, the page hides it after 12 h)
-  payload.ratesJobVer = 'v1.13.0 · 12 Dec 2026';
+  payload.ratesJobVer = 'v1.15.0 · 30 Dec 2026';
   try { payload.liveRate = await liveIndicative(payload); }
   catch (e) {
     console.warn('runFetchCycle: live indicative failed:', e.message);
@@ -1589,9 +1623,8 @@ async function runFetchCycle() {
     // that landed. niftyClose empty is EXPECTED until the
     // BHARATSTOCK_API_KEY secret is added — not an error.
     horoscopeSigns: Object.keys(horoscopeBySign).length,
-    niftyClose: nifty.niftyClose,
-    niftyChangePct: nifty.niftyChangePct,
-    niftyDate: nifty.niftyDate,
+    niftyClose: payload.niftyClose,
+    markets: (payload.markets || []).map((x) => x.n + ' ' + x.v + ' ' + x.p + '% ' + x.src).join(' · '),
     // 2026-09-08 — isStockFetchRun tells you at a glance from the Actions
     // log alone whether THIS run was expected to refresh stock data or
     // just carry yesterday's forward — bankNiftyClose/roeStocks empty on
