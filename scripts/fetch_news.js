@@ -15,6 +15,9 @@
  *           existing source
  *   PATCH — bug fix, wording/comment change, no new data written
  *
+ * v1.16.0 (2027-01-02) — MINOR (user: Markets page of the Davan app): new field `marketDays` {nifty, bankNifty, sensex: [[day, open, high, low, close], ...]},
+ *                        the last 23 trading days, oldest first. Yahoo fills the past days once a day; today's line comes from the index answer itself
+ *                        (0 = not known). When Yahoo does not answer, the kept days stay and today's is added. About 3 KB more in widgetConfig/news.
  * v1.15.0 (2026-12-30) — FIX (user: "market is missing"): BharatStock refuses all day (429) and each run then wrote blanks. Nifty 50, Nifty Bank and now
  *                        Sensex come from Moneycontrol, then NSE, then Yahoo; the last good figure is kept when none answers. New field `markets`.
  * v1.14.0 (2026-12-30) — MINOR (user: news with pictures and links in the new Davan app): also saves the story's own page of each headline as
@@ -1100,22 +1103,45 @@ const MKT = [{ k: 'nifty', n: 'Nifty 50', mc: 'in%3BNSX', nse: 'NIFTY 50', y: '%
 const mktUa = { headers: { 'User-Agent': 'Mozilla/5.0' } };
 // Moneycontrol answers curl but refuses node's own fetch (davan-scraper money/CAN-DO.md)
 const curlText = (u) => new Promise((ok, no) => require('child_process').execFile('curl', ['-sf', '-m', '12', '-A', 'Mozilla/5.0', u], (e, o) => (e ? no(new Error('curl ' + e.code)) : ok(o))));
-function mktRow(m, v, prev, ms, src) {
+function mktRow(m, v, prev, ms, src, ohl) {
   v = Number(v); prev = Number(prev); if (!(v > 0) || !(prev > 0) || Math.abs(v / prev - 1) > 0.25 || !(ms > 0)) throw new Error('odd answer');
   const i = new Date(ms + 19800000), min = i.getUTCHours() * 60 + i.getUTCMinutes(), day = i.toISOString().slice(0, 10), c = v - prev, p = (c / prev) * 100;
-  return { k: m.k, n: m.n, v: v.toFixed(2), c: (c >= 0 ? '+' : '') + c.toFixed(2), p: (p >= 0 ? '+' : '') + p.toFixed(2), d: day, t: ms, open: min < 930, src };
+  return { k: m.k, n: m.n, v: v.toFixed(2), c: (c >= 0 ? '+' : '') + c.toFixed(2), p: (p >= 0 ? '+' : '') + p.toFixed(2), d: day, t: ms, open: min < 930, src, ohl: (ohl || []).map((x) => Number(x) || 0) };
 }
 async function fetchMarkets() {
   const out = []; let nse = null;
   for (const m of MKT) {
     const ways = [
-      async () => { const d = JSON.parse(await curlText('https://priceapi.moneycontrol.com/pricefeed/notapplicable/inidicesindia/' + m.mc)).data; return mktRow(m, d.pricecurrent, d.priceprevclose, Number(d.lastupd_epoch) * 1000, 'moneycontrol'); },
-      async () => { if (!m.nse) throw new Error('not on NSE'); if (!nse) nse = await (await fetchWithTimeout('https://www.nseindia.com/api/allIndices', mktUa)).json(); const d = nse.data.find((x) => x.index === m.nse); return mktRow(m, d.last, d.previousClose, Date.parse(nse.timestamp + ' GMT+0530'), 'nse'); },
+      async () => { const d = JSON.parse(await curlText('https://priceapi.moneycontrol.com/pricefeed/notapplicable/inidicesindia/' + m.mc)).data; return mktRow(m, d.pricecurrent, d.priceprevclose, Number(d.lastupd_epoch) * 1000, 'moneycontrol', [d.OPEN, d.HIGH, d.LOW]); },
+      async () => { if (!m.nse) throw new Error('not on NSE'); if (!nse) nse = await (await fetchWithTimeout('https://www.nseindia.com/api/allIndices', mktUa)).json(); const d = nse.data.find((x) => x.index === m.nse); return mktRow(m, d.last, d.previousClose, Date.parse(nse.timestamp + ' GMT+0530'), 'nse', [d.open, d.high, d.low]); },
       async () => { const d = (await (await fetchWithTimeout('https://query1.finance.yahoo.com/v8/finance/chart/' + m.y + '?range=1d&interval=1d', mktUa)).json()).chart.result[0].meta; const q = Number(d.regularMarketChangePercent); return mktRow(m, d.regularMarketPrice, d.regularMarketChangePercent != null && Math.abs(q) < 25 ? d.regularMarketPrice / (1 + q / 100) : d.chartPreviousClose || d.previousClose, d.regularMarketTime * 1000, 'yahoo'); },
     ];
     for (const w of ways) { try { out.push(await w()); break; } catch (e) { console.warn('fetchMarkets ' + m.n + ':', e.message); } }
   }
   return out;
+}
+
+// v1.16.0 — the last 23 trading days of each index: [day, open, high, low, close], oldest first. old = what is stored now, rows = today's answers.
+// The past is asked from Yahoo once a day (or again while it is short); the index answer writes its own day, so the page is never behind.
+const DAYS_KEPT = 23;
+function mergeDays(old, hist, row) {
+  const by = {}; for (const a of [old, hist]) for (const x of Array.isArray(a) ? a : []) if (x && /^\d{4}-\d\d-\d\d$/.test(x[0]) && Number(x[4]) > 0) by[x[0]] = x;
+  if (row && Number(row.v) > 0) { const was = by[row.d] || [], o = row.ohl || []; by[row.d] = [row.d, o[0] || was[1] || 0, o[1] || was[2] || 0, o[2] || was[3] || 0, Number(row.v)]; }
+  return Object.keys(by).sort().slice(-DAYS_KEPT).map((d) => by[d]);
+}
+async function fetchMarketDays(old, oldAt, rows) {
+  const out = {}, today = new Date(Date.now() + 19800000).toISOString().slice(0, 10); let ok = true;
+  for (const m of MKT) {
+    const was = (old || {})[m.k] || []; let hist = [];
+    if (oldAt !== today || was.length < 15) {
+      try {
+        const r = JSON.parse(await curlText('https://query1.finance.yahoo.com/v8/finance/chart/' + m.y + '?range=2mo&interval=1d')).chart.result[0], q = r.indicators.quote[0], f = (x) => Math.round((Number(x) || 0) * 100) / 100;
+        hist = r.timestamp.map((t, i) => [new Date((t + 19800) * 1000).toISOString().slice(0, 10), f(q.open[i]), f(q.high[i]), f(q.low[i]), f(q.close[i])]).filter((x) => x[4] > 0);
+      } catch (e) { ok = false; console.warn('fetchMarketDays ' + m.n + ':', e.message); }
+    }
+    const l = mergeDays(was, hist, rows.find((x) => x.k === m.k)); if (l.length) out[m.k] = l;
+  }
+  return { days: out, at: ok ? today : oldAt || '' };
 }
 
 async function fetchNiftyData() {
@@ -1498,6 +1524,8 @@ async function runFetchCycle() {
       const x = payload.markets.find((y) => y.k === k), f = [k + 'Close', k + 'ChangePct', k + 'Date'];
       const val = x && !x.open ? [x.v, x.p, x.d] : f.map((y) => prev[y] || ''); f.forEach((y, i) => { payload[y] = val[i]; });
     }
+    const md = await fetchMarketDays(prev.marketDays, prev.marketDaysAt, markets); payload.marketDays = md.days; payload.marketDaysAt = md.at;   // v1.16.0
+    payload.markets = payload.markets.map(({ ohl, ...x }) => x);
   } catch (e) { console.warn('runFetchCycle: markets:', e.message); }
   // v1.5.0 — the currencies keep their last value when a fetch fails, like gold
   if (!payload.usdInrRate || !payload.aedInrRate || payload.fx.some((x) => !x.r)) {
@@ -1584,7 +1612,7 @@ async function runFetchCycle() {
   }
 
   // v1.10.0 — live indicative rate (kept from the previous run when the spot source fails, the page hides it after 12 h)
-  payload.ratesJobVer = 'v1.15.0 · 30 Dec 2026';
+  payload.ratesJobVer = 'v1.16.0 · 2 Jan 2027';
   try { payload.liveRate = await liveIndicative(payload); }
   catch (e) {
     console.warn('runFetchCycle: live indicative failed:', e.message);
@@ -1625,6 +1653,7 @@ async function runFetchCycle() {
     horoscopeSigns: Object.keys(horoscopeBySign).length,
     niftyClose: payload.niftyClose,
     markets: (payload.markets || []).map((x) => x.n + ' ' + x.v + ' ' + x.p + '% ' + x.src).join(' · '),
+    marketDays: Object.entries(payload.marketDays || {}).map(([k, l]) => k + ' ' + l.length + ' days to ' + l[l.length - 1][0]).join(' · '),
     // 2026-09-08 — isStockFetchRun tells you at a glance from the Actions
     // log alone whether THIS run was expected to refresh stock data or
     // just carry yesterday's forward — bankNiftyClose/roeStocks empty on
